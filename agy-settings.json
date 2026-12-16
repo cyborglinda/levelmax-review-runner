@@ -1,0 +1,17 @@
+{
+  "modelProvider": "gemini",
+  "toolPermission": "strict",
+  "permissions": {
+    "deny": [
+      "write_file(*)",
+      "command(*)",
+      "execute_url(*)",
+      "mcp(*)",
+      "read_file(/proc)",
+      "read_file(/sys)",
+      "read_file(/etc)",
+      "read_file(/home/runner)",
+      "read_file(/home/keyproxy)"
+    ]
+  }
+}

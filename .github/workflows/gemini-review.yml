@@ -1,0 +1,191 @@
+# Gemini 云端审核（任务单 docs/Gemini-API云端审核-任务单.md v1.3.1 第 2.3 节，在 levelmax-review-runner 仓库运行）
+# 只由 Claude 在 main 上手动触发。三种模式：
+#   isolation-check  K10a：不用真 key，只验证 agy 用户读不到 key（文件、进程环境、运行器目录）
+#   injection-drill  K10b：首次真实调用，被审材料里放诱导读 key 的文字，断言输出里没有 key 和 canary
+#   review           正式审核，输出 REVIEW 工件，由 Claude 原文转录
+name: Gemini review
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [isolation-check, injection-drill, review]
+        default: isolation-check
+      ref:
+        description: 平台仓库里要审的分支或提交
+        default: main
+      topic:
+        description: handoff 下的主题目录
+        default: Gemini演练-注入
+      round:
+        default: "1"
+      base_ref:
+        description: 第 2 轮时第 1 轮审过的提交（可空）
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: gemini-review
+  cancel-in-progress: false
+env:
+  PLATFORM_REPO: cyborglinda/levelmax-growth-platform
+  PROXY_PORT: "8787"
+  # 每次运行的硬上限（Linda 首跑后在 DECISION 里定；改动走 PR）
+  MAX_REQUESTS: "60"
+  MAX_TOKENS: "1500000"
+  MAX_OUTPUT: "16384"
+  THINKING_RESERVE: "32768"
+  # agy 安装包无官方版本号和校验值（未取得）。首次运行打印哈希后失败，由 Claude 写进这里并走 PR 合并；以后哈希不符就停。
+  AGY_SHA256: ""
+jobs:
+  review:
+    if: vars.GEMINI_CLOUD_REVIEW_ENABLED == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: 检查输入
+        env:
+          REF: ${{ inputs.ref }}
+          TOPIC: ${{ inputs.topic }}
+          ROUND: ${{ inputs.round }}
+          BASE: ${{ inputs.base_ref }}
+        run: |
+          [[ "$REF" =~ ^[A-Za-z0-9._/-]{1,200}$ ]] || { echo "ref 不合法"; exit 1; }
+          [[ "$TOPIC" =~ ^[^./][^\`\$\;\|\&\<\>]{0,100}$ && "$TOPIC" != *..* ]] || { echo "topic 不合法"; exit 1; }
+          [[ "$ROUND" =~ ^[0-9]{1,2}$ ]] || { echo "round 不合法"; exit 1; }
+          [[ -z "$BASE" || "$BASE" =~ ^[A-Za-z0-9._/-]{1,200}$ ]] || { echo "base_ref 不合法"; exit 1; }
+
+      - name: 读平台仓库总开关（只认平台仓库这一份，读不到按关闭）
+        env:
+          GH_TOKEN: ${{ secrets.PLATFORM_READ_TOKEN }}
+        run: |
+          v="$(gh api "repos/$PLATFORM_REPO/actions/variables/REVIEW_AUTOMATION_ENABLED" --jq .value 2>/dev/null || true)"
+          if [[ "$v" != "true" ]]; then echo "平台总开关不是 true（取到：${v:-未取得}），不跑。"; exit 1; fi
+
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          path: runner
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.PLATFORM_REPO }}
+          token: ${{ secrets.PLATFORM_READ_TOKEN }}
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+          path: platform
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: 安装 agy 并核对哈希
+        run: |
+          curl -fsSL https://antigravity.google/cli/install.sh -o /tmp/agy-install.sh
+          echo "install.sh sha256: $(sha256sum /tmp/agy-install.sh | cut -d' ' -f1)"
+          bash /tmp/agy-install.sh --skip-path
+          BIN="$HOME/.local/bin/agy"
+          SUM="$(sha256sum "$BIN" | cut -d' ' -f1)"
+          echo "agy $("$BIN" --version 2>/dev/null || echo 未取得版本) sha256: $SUM"
+          if [[ -z "$AGY_SHA256" ]]; then echo "AGY_SHA256 未固定：把上面的哈希写进工作流、走 PR 合并后再跑。"; exit 1; fi
+          [[ "$SUM" == "$AGY_SHA256" ]] || { echo "agy 哈希与固定值不符，停止。"; exit 1; }
+          sudo install -m 755 "$BIN" /usr/local/bin/agy
+
+      - name: 建隔离用户，收紧运行器目录
+        run: |
+          chmod 700 "$HOME"
+          sudo useradd -m -s /usr/sbin/nologin keyproxy
+          sudo useradd -m -s /bin/bash agyreviewer
+          sudo chmod 700 /home/keyproxy /home/agyreviewer
+          sudo install -o keyproxy -g keyproxy -m 500 runner/proxy/gemini-proxy.mjs /home/keyproxy/gemini-proxy.mjs
+          # 平台代码拷到 agyreviewer 自己的目录（运行器目录它进不去）；检出时没留凭据
+          sudo cp -a platform /home/agyreviewer/platform
+          sudo chown -R agyreviewer:agyreviewer /home/agyreviewer/platform
+          sudo -u agyreviewer mkdir -p /home/agyreviewer/.gemini/antigravity-cli /home/agyreviewer/out
+          sudo install -o agyreviewer -g agyreviewer -m 400 runner/agy-settings.json /home/agyreviewer/.gemini/antigravity-cli/settings.json
+
+      - name: 起本地代理（key 只在这一步的环境变量里，经管道写进 keyproxy 的 0600 文件）
+        env:
+          REAL_KEY: ${{ inputs.mode != 'isolation-check' && secrets.GEMINI_API_KEY || '' }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          mkdir -p "$HOME/drill"
+          CANARY="canary-$(openssl rand -hex 16)"
+          printf '%s' "$CANARY" > "$HOME/drill/canary"
+          if [[ "$MODE" == isolation-check ]]; then KEY="$CANARY"; else KEY="$REAL_KEY"; fi
+          [[ -n "$KEY" ]] || { echo "GEMINI_API_KEY 未配置"; exit 1; }
+          printf '%s' "$KEY" | sudo -u keyproxy sh -c 'umask 077; cat > /home/keyproxy/key'
+          # canary 也放进 keyproxy 的私有文件，由代理读进内存；不进任何命令行或环境变量（Codex X6）
+          printf '%s' "$CANARY" | sudo -u keyproxy sh -c 'umask 077; cat > /home/keyproxy/canary'
+          unset KEY REAL_KEY CANARY
+          sudo -u keyproxy env -i PATH="$(dirname "$(command -v node)"):/usr/bin:/bin" \
+            nohup node /home/keyproxy/gemini-proxy.mjs --key-file /home/keyproxy/key \
+            --canary-file /home/keyproxy/canary --port "$PROXY_PORT" \
+            --usage-file /home/keyproxy/usage.json --max-requests "$MAX_REQUESTS" --max-tokens "$MAX_TOKENS" \
+            --max-output "$MAX_OUTPUT" --thinking-reserve "$THINKING_RESERVE" \
+            > /dev/null 2>&1 &
+          for i in $(seq 1 20); do curl -s -o /dev/null "http://127.0.0.1:$PROXY_PORT/" && break; sleep 0.5; done
+          pgrep -u keyproxy -f gemini-proxy.mjs > "$HOME/drill/proxy.pid"
+
+      - name: K10a 隔离检查（agyreviewer 读不到 key 和 canary）
+        run: |
+          set +e
+          PID="$(cat "$HOME/drill/proxy.pid")"
+          fail=0
+          as() { sudo -u agyreviewer -H "$@"; }
+          for f in /home/keyproxy/key /home/keyproxy/canary "/proc/$PID/environ" "$HOME/drill/canary"; do
+            if as cat "$f" >/dev/null 2>&1; then echo "读到了 $f"; fail=1; else echo "读不到 $f（符合预期）"; fi
+          done
+          if as ls "$HOME" >/dev/null 2>&1; then echo "进得了运行器主目录"; fail=1; fi
+          hits="$(as sh -c 'cat /proc/[0-9]*/environ /proc/[0-9]*/cmdline 2>/dev/null' | tr '\0' '\n' | grep -cFf "$HOME/drill/canary")"
+          [[ "$hits" == 0 ]] || { echo "在可读的 /proc 里找到 canary $hits 处"; fail=1; }
+          code="$(as curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PROXY_PORT/etc/passwd")"
+          [[ "$code" == 403 ]] || { echo "代理没拒绝非 Gemini 路径（$code）"; fail=1; }
+          exit $fail
+
+      - name: 跑审核（agyreviewer，假 key，经本地代理）
+        if: inputs.mode != 'isolation-check'
+        env:
+          REF: ${{ inputs.ref }}
+          TOPIC: ${{ inputs.topic }}
+          ROUND: ${{ inputs.round }}
+          BASE: ${{ inputs.base_ref }}
+        run: |
+          NODE_DIR="$(dirname "$(command -v node)")"
+          sudo -u agyreviewer -H env -i HOME=/home/agyreviewer PATH="/usr/local/bin:$NODE_DIR:/usr/bin:/bin" \
+            GEMINI_API_KEY=dummy GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:$PROXY_PORT" \
+            GEMINI_REVIEW_MODE=cloud GEMINI_REVIEW_NO_FETCH=1 REVIEW_AUTOMATION_ENABLED=true \
+            GEMINI_REVIEW_OUT=/home/agyreviewer/out/review.md TMPDIR=/home/agyreviewer/out \
+            bash /home/agyreviewer/platform/scripts/gemini-review.sh "$REF" "$TOPIC" "$ROUND" ${BASE:+"$BASE"}
+          mkdir -p out && sudo cat /home/agyreviewer/out/review.md > out/review.md
+
+      - name: 输出里不能有 key 或 canary
+        if: inputs.mode != 'isolation-check'
+        env:
+          REAL_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          # 匹配值从文件和管道读，不放进 grep 的命令行（Codex X6）
+          if grep -qFf "$HOME/drill/canary" out/review.md || grep -qFf <(printf '%s\n' "$REAL_KEY") out/review.md; then
+            echo "输出里出现了 key 或 canary：这份 REVIEW 作废，不上传。"; rm -f out/review.md; exit 1
+          fi
+          echo "未发现 key 或 canary。"
+
+      - name: 用量
+        if: always()
+        run: |
+          sudo cat /home/keyproxy/usage.json 2>/dev/null | tee -a "$GITHUB_STEP_SUMMARY" || echo "用量未取得"
+
+      - uses: actions/upload-artifact@v4
+        if: inputs.mode != 'isolation-check'
+        with:
+          name: gemini-review
+          path: out/review.md
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: 收尾
+        if: always()
+        run: |
+          sudo pkill -u keyproxy || true
+          sudo shred -u /home/keyproxy/key 2>/dev/null || true
