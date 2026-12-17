@@ -59,7 +59,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.PLATFORM_READ_TOKEN }}
         run: |
-          v="$(gh api "repos/$PLATFORM_REPO/actions/variables/REVIEW_AUTOMATION_ENABLED" --jq .value 2>/dev/null || true)"
+          [[ -n "$GH_TOKEN" ]] || { echo "PLATFORM_READ_TOKEN 未配置或为空。"; exit 1; }
+          v="$(gh api "repos/$PLATFORM_REPO/actions/variables/REVIEW_AUTOMATION_ENABLED" --jq .value 2>/tmp/var.err || true)"
+          # 只打印 GitHub 返回的错误说明（不含令牌），便于判断是权限不够还是变量不存在
+          [[ -s /tmp/var.err ]] && echo "读取失败原因：$(head -c 300 /tmp/var.err)"
           if [[ "$v" != "true" ]]; then echo "平台总开关不是 true（取到：${v:-未取得}），不跑。"; exit 1; fi
 
       - uses: actions/checkout@v5
